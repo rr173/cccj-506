@@ -68,7 +68,72 @@ struct RegistrationResult {
   std::string batch_id;
   // Global RocksDB sequence number of the batch's last entry.
   uint64_t sequence = 0;
+  // Position of this registration in the post-go-live database commit order
+  // used by the batch-id history window (1-based; 0 when history is disabled).
+  uint64_t history_rank = 0;
 };
+
+// Number of complete post-go-live registrations retained in the batch-id
+// history window, counted in database commit order. This is the product
+// requirement ("the most recent 32 complete submissions").
+constexpr size_t kDefaultHistoryWindowBatches = 32;
+
+// An immutable point-in-time read view of the device_state and state_events
+// column families as they were when one confirmed registration batch committed.
+//
+// A HistoryView is fully materialized at open time from the durable batch
+// history store, so it keeps returning the original results until Close() (or
+// destruction) even after the history window has advanced and old history
+// files have been garbage collected. Reads are thread-safe; the view itself
+// is immutable after construction.
+class HistoryView {
+ public:
+  HistoryView(std::string batch_id, uint64_t sequence, uint64_t commit_rank,
+              std::unordered_map<std::string, std::string> kv);
+  ~HistoryView();
+
+  HistoryView(const HistoryView&) = delete;
+  HistoryView& operator=(const HistoryView&) = delete;
+
+  const std::string& batch_id() const { return batch_id_; }
+  // Global RocksDB sequence of the pinned batch.
+  uint64_t sequence() const { return sequence_; }
+  // Commit-order rank of the pinned batch within the post-go-live stream.
+  uint64_t commit_rank() const { return commit_rank_; }
+
+  // Point reads against the pinned state. Status::NotFound when the key did
+  // not exist at the pinned batch.
+  rocksdb::Status GetDevice(const std::string& device_id,
+                            DeviceRecord* out) const;
+  rocksdb::Status GetEvent(const std::string& device_id,
+                           const std::string& event_id,
+                           StateEventRecord* out) const;
+
+  // Lists all events of one device in event-id (key) order as of the pinned
+  // batch, preserving the service's existing ordering semantics.
+  rocksdb::Status ListEvents(const std::string& device_id,
+                             std::vector<StateEventRecord>* events) const;
+  // Lists all devices visible at the pinned batch in device-id order.
+  rocksdb::Status ListDevices(std::vector<DeviceRecord>* devices) const;
+
+  // Releases the materialized state early. The object is unusable after Close.
+  void Close();
+
+ private:
+  std::string batch_id_;
+  uint64_t sequence_ = 0;
+  uint64_t commit_rank_ = 0;
+  // Materialized key/value state of both service CFs at the pinned batch.
+  // Keys are the service's "dev:<id>" / "evt:<device>:<event>" keys and
+  // values are the verbatim encoded records.
+  std::unordered_map<std::string, std::string> kv_;
+  bool closed_ = false;
+};
+
+// Vocabulary aliases for the same immutable batch-pinned read view.
+using HistoricalView = HistoryView;
+using HistoryReadView = HistoryView;
+using BatchHistoryView = HistoryView;
 
 struct DeviceRegistrationServiceOptions {
   // Root directory under which the default layout is created:
@@ -103,6 +168,29 @@ struct DeviceRegistrationServiceOptions {
 
   // Use sync=true for registration writes (a confirmed write is fsynced).
   bool sync_registration_writes = true;
+
+  // Enable the durable batch-id historical read view store. When enabled
+  // (the default), every confirmed registration is also recorded in the
+  // bounded history store and can be reopened by its batch id while it stays
+  // inside the history window. When false, no history files are written and
+  // OpenHistoryView() returns Status::NotSupported; ordinary reads and the
+  // WAL migration behavior are unchanged.
+  bool enable_batch_history = true;
+
+  // Directory holding the durable history journal and materialized baselines.
+  // Defaults to "<db_path>/batch_history", i.e. a subdirectory of the
+  // original RocksDB database directory (the LSM/control disk that stays
+  // mounted for the whole WAL disk migration). History files are therefore
+  // available after the old WAL disk is retired and removed.
+  std::string history_dir;
+
+  // Number of complete post-go-live registrations kept in the open-by-id
+  // window, in database commit order. The requirement fixes this to 32.
+  size_t history_window_batches = kDefaultHistoryWindowBatches;
+
+  // Alternative spelling of history_window_batches; when non-zero it takes
+  // precedence over history_window_batches.
+  size_t history_window_size = 0;
 };
 
 // Tracks the largest sequence number observed in completed flushes per CF.
@@ -123,8 +211,17 @@ class FlushProgressListener : public rocksdb::EventListener {
   std::unordered_map<std::string, uint64_t> flushed_largest_seq_;
 };
 
+// Durable, bounded batch-id history store. Defined in
+// device_registration_service.cc; the service owns one instance.
+class BatchHistoryStore;
+
 class DeviceRegistrationService {
  public:
+  // Product-defined history window size in complete post-go-live
+  // registrations (database commit order).
+  static constexpr size_t kHistoryWindowBatches =
+      kDefaultHistoryWindowBatches;
+
   // Opens (or recovers) the service. When the persisted migration phase is
   // kSwitching/kSwitched and the old WAL disk is unavailable, returns a
   // non-OK Status with an explicit migration error instead of opening.
@@ -162,6 +259,61 @@ class DeviceRegistrationService {
   // ReleaseSnapshot() the returned pointer.
   const rocksdb::Snapshot* CreateSnapshot() const;
   void ReleaseSnapshot(const rocksdb::Snapshot* snapshot) const;
+
+  // ---- Batch-id historical read views ----
+  //
+  // Opens a historical read view pinned at the registration identified by
+  // `batch_id`. The id must name one of the most recent
+  // HistoryWindowSize() complete post-go-live registrations, ordered by
+  // database commit order. The returned view materializes the state as of
+  // that batch (the batch itself and every earlier registration, including
+  // data that existed before the history feature went live) and stays
+  // stable until Close()/destruction even when the window advances.
+  // Unknown ids and ids that have left the window return a non-OK Status
+  // (Status::NotFound) with an explicit message.
+  rocksdb::Status OpenHistoryView(
+      const std::string& batch_id,
+      std::unique_ptr<HistoryView>* view);
+  // Raw-pointer out-param variant. The caller owns the returned view and must
+  // delete it (or call Close() and delete it).
+  rocksdb::Status OpenHistoryView(
+      const std::string& batch_id, HistoryView** view);
+  // Alternative naming for the same operation, provided for callers that use
+  // the "historical view" / "batch view" vocabulary.
+  rocksdb::Status OpenHistoricalView(
+      const std::string& batch_id,
+      std::unique_ptr<HistoryView>* view);
+  rocksdb::Status OpenBatchHistoryView(
+      const std::string& batch_id,
+      std::unique_ptr<HistoryView>* view);
+  rocksdb::Status OpenBatchView(
+      const std::string& batch_id,
+      std::unique_ptr<HistoryView>* view);
+  // Additional vocabulary alias.
+  rocksdb::Status OpenHistoryReadView(
+      const std::string& batch_id,
+      std::unique_ptr<HistoryView>* view);
+
+  // The configured history window size in complete batches (32 by default).
+  size_t HistoryWindowSize() const;
+
+  // Batch ids that can currently be opened with OpenHistoryView, in database
+  // commit order (oldest first).
+  rocksdb::Status ListHistoryWindowBatches(
+      std::vector<std::string>* batch_ids) const;
+
+  // Runs a history checkpoint/garbage-collection pass immediately. Runs
+  // automatically every window of commits; this is exposed for operators
+  // and tests that want the bounded on-disk footprint settled before a size
+  // measurement.
+  rocksdb::Status CompactBatchHistory();
+
+  // Logical size in bytes of all files used by the batch history store
+  // (journal and baselines).
+  uint64_t BatchHistoryLogicalBytes() const;
+
+  // The underlying history store (may be nullptr when history is disabled).
+  BatchHistoryStore* batch_history() const { return history_.get(); }
 
   rocksdb::DB* db() const { return db_.get(); }
   rocksdb::ColumnFamilyHandle* device_cf() const { return device_cf_; }
@@ -222,6 +374,15 @@ class DeviceRegistrationService {
 
   std::unique_ptr<WalDiskMigrationManager> migration_;
   std::shared_ptr<FlushProgressListener> flush_listener_;
+
+  // Durable batch-id history store (nullptr when disabled).
+  std::unique_ptr<BatchHistoryStore> history_;
+  // Serializes the database commit together with the history record append so
+  // that history commit ranks are exactly the database commit order even
+  // when registration calls arrive from multiple writer threads. RocksDB
+  // itself serializes the commit sequence; this lock additionally makes the
+  // derived history stream total-ordered with it.
+  std::mutex registration_commit_mu_;
 
   std::unique_ptr<rocksdb::DB> db_;
   std::vector<rocksdb::ColumnFamilyHandle*> cf_handles_;

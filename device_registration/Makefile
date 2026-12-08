@@ -33,34 +33,56 @@ ROCKSDB_LDLIBS := -lpthread -lrt -ldl -lz -lbz2 -lzstd -lm
 MODULE_SRCS := wal_disk_router.cc wal_migration.cc device_registration_service.cc
 MODULE_OBJS := $(patsubst %.cc,$(BUILD_DIR)/%.o,$(MODULE_SRCS))
 TEST_OBJ := $(BUILD_DIR)/device_registration_test.o
+HIST_TEST_OBJ := $(BUILD_DIR)/device_history_test.o
 GTEST_OBJ := $(BUILD_DIR)/gtest-all.o
 TEST_BIN := $(BUILD_DIR)/device_registration_test
+HIST_TEST_BIN := $(BUILD_DIR)/device_history_test
+DEP_FILES := $(MODULE_OBJS:.o=.d) $(TEST_OBJ:.o=.d) $(HIST_TEST_OBJ:.o=.d)
 
-.PHONY: all test clean gtest
+.PHONY: all test clean gtest test-history history-bench
 
-all: $(TEST_BIN)
+all: $(TEST_BIN) $(HIST_TEST_BIN)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
+-include $(DEP_FILES)
+
 $(BUILD_DIR)/%.o: %.cc | $(BUILD_DIR)
-	$(CXX) $(CXXSTD) $(RTTI_FLAG) -O1 -g $(WARN) $(PLATFORM_DEFS) $(INCLUDES) -c $< -o $@
+	$(CXX) $(CXXSTD) $(RTTI_FLAG) -O1 -g $(WARN) -MMD -MP $(PLATFORM_DEFS) $(INCLUDES) -c $< -o $@
 
 # gtest 1.8.1 is older; build it with C++17 to avoid C++20 friction.
 $(BUILD_DIR)/gtest-all.o: $(GTEST_ALL_SRC) | $(BUILD_DIR)
 	$(CXX) -std=c++17 $(RTTI_FLAG) -O1 -g -Wall -Wno-unused-parameter $(INCLUDES) -c $< -o $@
 
-$(TEST_OBJ): device_registration_test.cc | $(BUILD_DIR)
-	$(CXX) $(CXXSTD) $(RTTI_FLAG) -O1 -g $(WARN) $(PLATFORM_DEFS) $(INCLUDES) -c $< -o $@
+$(TEST_OBJ): device_registration_test.cc device_registration_service.h wal_disk_router.h wal_migration.h | $(BUILD_DIR)
+	$(CXX) $(CXXSTD) $(RTTI_FLAG) -O1 -g $(WARN) -MMD -MP $(PLATFORM_DEFS) $(INCLUDES) -c $< -o $@
+
+$(HIST_TEST_OBJ): device_history_test.cc device_registration_service.h wal_disk_router.h wal_migration.h | $(BUILD_DIR)
+	$(CXX) $(CXXSTD) $(RTTI_FLAG) -O1 -g $(WARN) -MMD -MP $(PLATFORM_DEFS) $(INCLUDES) -c $< -o $@
 
 $(TEST_BIN): $(MODULE_OBJS) $(TEST_OBJ) $(GTEST_OBJ) $(ROCKSDB_LIB)
 	$(CXX) $(CXXSTD) -O1 -g $(MODULE_OBJS) $(TEST_OBJ) $(GTEST_OBJ) \
+	  $(ROCKSDB_LIB) $(ROCKSDB_LDLIBS) -o $@
+
+$(HIST_TEST_BIN): $(MODULE_OBJS) $(HIST_TEST_OBJ) $(GTEST_OBJ) $(ROCKSDB_LIB)
+	$(CXX) $(CXXSTD) -O1 -g $(MODULE_OBJS) $(HIST_TEST_OBJ) $(GTEST_OBJ) \
 	  $(ROCKSDB_LIB) $(ROCKSDB_LDLIBS) -o $@
 
 # Build and run the full suite. Extra gtest args via GTEST_ARGS, e.g.
 #   make test GTEST_ARGS='--gtest_filter=*Headline*'
 test: $(TEST_BIN)
 	$(TEST_BIN) $(GTEST_ARGS)
+
+# Build and run the batch-history view suite (includes the 64 MiB budget
+# benchmark; filter with GTEST_ARGS, e.g.
+#   make test-history GTEST_ARGS='--gtest_filter=HistoryWindowTest.*'
+test-history: $(HIST_TEST_BIN)
+	$(HIST_TEST_BIN) $(GTEST_ARGS)
+
+# Run only the fast correctness tests, excluding the long storage benchmark.
+test-history-fast: $(HIST_TEST_BIN)
+	$(HIST_TEST_BIN) --gtest_filter='-*SixtyFourMiBBudget*' $(GTEST_ARGS)
 
 clean:
 	rm -rf $(BUILD_DIR)

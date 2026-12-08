@@ -19,10 +19,22 @@ if [ ! -f "$ROCKSDB_ROOT/librocksdb.a" ]; then
     AUTO_CLEAN=1 DISABLE_WARNING_AS_ERROR=1
 fi
 
-echo "Building device registration test binary..."
+echo "Building device registration test binaries..."
 make -j"$(nproc)"
 
-echo "Running acceptance tests..."
+echo "Running WAL migration / registration acceptance tests..."
 # Give each test case a generous timeout when run directly; the suite itself
 # caps the long concurrency scenario internally.
 ./build/device_registration_test "$@"
+
+echo "Running batch-id history view acceptance tests..."
+# The history suite includes the exact 64 MiB storage-budget benchmark; pass
+# GTEST_ARGS via the environment or a filter to select a subset, e.g.
+#   GTEST_ARGS='--gtest_filter=HistoryWindowTest.*' ./run_acceptance.sh
+# Note: extra script arguments above are forwarded to the main suite only.
+if [ -n "${GTEST_ARGS:-}" ]; then
+  # shellcheck disable=SC2086
+  ./build/device_history_test $GTEST_ARGS
+else
+  ./build/device_history_test
+fi
