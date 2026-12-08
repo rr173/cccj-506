@@ -15,13 +15,15 @@ semantics.
 
 | File | Role |
 |------|------|
-| `device_registration_service.h/.cc` | `DeviceRegistrationService`: the two-CF registration API, atomic cross-CF batches, point/range reads, snapshots, flush-progress listener, migration orchestration, and the batch-id historical view store (`HistoryView` + internal `BatchHistoryStore`) |
+| `device_registration_service.h/.cc` | `DeviceRegistrationService`: the two-CF registration API, atomic cross-CF batches, point/range reads, snapshots, flush-progress listener, migration orchestration, the batch-id historical view store (`HistoryView` + internal `BatchHistoryStore`), and the named-subscription pass-through API |
+| `subscription_store.h/.cc` | `SubscriptionStore`: durable named receiver subscriptions -- materialized full-database initial copies at one commit point, a gap-free per-subscription delivery journal, independent durable acknowledgment positions, bounded retention/GC, and torn-tail-safe recovery |
 | `wal_disk_router.h/.cc` | `WalDiskRouterFileSystem`: a `rocksdb::FileSystem` decorator that routes one logical WAL directory to two physical directories (old/new disk), merges listings for recovery, and supports a new-disk-only retired view |
 | `wal_migration.h/.cc` | `WalDiskMigrationManager` + `WalMigrationStore`: the migration state machine (`no_migration -> switching -> switched -> retired`), the checksummed durable boundary record (`meta/wal_migration.boundary`, atomic rename + fsync), recovery gate, and the queryable `ConfirmationBoundary` |
 | `device_registration_test.cc` | gtest suite covering the WAL migration acceptance scenarios, including concurrency, long snapshots, compaction, disk-fault injection, physical disk removal, and torn WAL tails |
 | `device_history_test.cc` | gtest suite for batch-id historical views: as-of reads/overwrite semantics, the 32-batch window and error paths, in-process pinning, restart, torn tail, WAL retirement + old-disk removal, parallel writers during compaction, go-live baseline, and the 64 MiB storage-budget benchmark |
-| `Makefile` | Builds both test binaries against `/workspace/librocksdb.a` and the bundled gtest 1.8.1 (`make`, `make test`, `make test-history`) |
-| `run_acceptance.sh` | Builds and runs both suites |
+| `subscription_test.cc` | gtest suite for named subscriptions: create/read/confirm the initial copy, same-name resume (also across restart), commit-order paging with the device state and paired event always on one page, idempotent acks and re-readable pages, independent positions, torn-tail recovery, backlog retention, late subscribers after GC, and the 6,000-registration / 32 MiB backlog-and-cleanup benchmark |
+| `Makefile` | Builds the three test binaries against `/workspace/librocksdb.a` and the bundled gtest 1.8.1 (`make`, `make test`, `make test-history`, `make test-subscription`) |
+| `run_acceptance.sh` | Builds and runs all three suites |
 
 ## Layout
 
@@ -249,6 +251,106 @@ minute):
 ```bash
 make -C /workspace/device_registration test-history-fast
 ```
+
+## Named receiver subscriptions
+
+Two independent receivers subscribe by name instead of polling the current
+key/value state, so an offline receiver that wakes up after an overnight
+backlog can collect every registration it missed, including repeated
+overwrites of the same device/event that ordinary point reads would have
+collapsed into only the final value.
+
+### Protocol
+
+1. **`CreateSubscription(name, &state)`** materializes an initial full-database
+   copy -- every `device_state` and `state_events` key/value pair at one
+   database commit point (a RocksDB snapshot) -- into a durable, checksummed
+   snapshot file. Registration keeps flowing while the copy is built. Creating
+   the same name again resumes the original subscription with its original
+   commit point and progress, including after the registration process
+   restarts; a different name starts an independent subscription at the
+   current tip.
+2. **`ReadSubscriptionSnapshot(name, &snapshot)`** re-reads the copy by name at
+   any time, before or after confirmation. The returned snapshot is fully
+   materialized and immutable, so it keeps its original bytes while
+   registration continues, files are compacted, or the service restarts. A
+   copy is retained until its receiver has applied every registration past
+   its commit point.
+3. **`ConfirmSubscriptionSnapshot(name)`** is the receiver's explicit
+   confirmation of the copy. Only after it succeeds can pages be collected;
+   the call is idempotent and durable.
+4. **`ReadSubscriptionPage(name, from_seq, max_entries, &page)`** returns one
+   page of registrations starting at a 1-based, per-subscription local
+   sequence. Entries are delivered in database commit order; each carries the
+   registration id, the current device-state record and its paired event
+   record (the exact two values of the atomic batch), and their service keys.
+   Repeated overwrites are delivered one entry per registration and the two
+   parts of a registration always share one entry. Unacknowledged pages can be
+   re-read; a page at/behind a fully released prefix returns an empty at-tip
+   page rather than an error.
+5. **`AckSubscription(name, seq)`** durably records (atomic state-file replace
+   + fsync) that `seq` and every earlier local sequence have been received.
+   Re-acknowledging the same or a lower sequence succeeds; another
+   subscription's position is never affected. Each subscription advances
+   independently from its own commit point.
+
+Applying the materialized copy and then the pages in order reproduces the
+registration database at the corresponding commit point (verified by the
+replay assertions in `subscription_test.cc`).
+
+### On-disk layout, retention and recovery
+
+Subscription files live in `<db_path>/subscriptions/` (override with
+`subscription_dir`), i.e. on the original LSM/control disk that stays mounted
+across a WAL migration:
+
+- `journal.log`: append-only CRC-framed records, one per confirmed
+  registration while at least one subscription exists, in commit order. A
+  frame is appended before the registration id is returned, so every id handed
+  to a caller has a complete frame; the file is fsynced on close and on every
+  GC rewrite. Recovery parses frames in order and stops/truncates at the first
+  truncated or CRC-bad tail, so a half-written registration never appears on
+  any page (the same durability model as the batch history journal).
+- `sub_<hash>.snapshot`: one atomically replaced, checksummed full-database
+  copy per subscription, written before any state file references it.
+- `sub_<hash>.state`: per-subscription durable state (commit point,
+  confirmation flag, acknowledged local sequence).
+- `counter.dat`: the durable allocation frontier plus the GC anchor.
+
+Retention is bounded by the slowest receiver: garbage collection only
+releases journal frames incorporated by *every* subscription (the smallest
+`snapshot boundary + local acks` position) and only removes a snapshot file
+once that receiver has reached its local tip. Before the first subscription
+ever exists, registrations are neither journaled nor counted (they are
+already inside any future subscription's materialized copy), so the feature
+costs no disk and no extra fsync when unused (`enable_subscriptions=false`
+writes no subscription files at all and the API returns `NotSupported`).
+
+A process crash that leaves a partial registration at the WAL tail is handled
+independently by RocksDB recovery (the partial batch is never applied) and by
+journal recovery (the partial frame is truncated); each receiver restarts at
+its persisted acknowledged position, already-answered acknowledgments stay
+valid, complete registrations are re-delivered in the original order, and the
+half registration appears on no page.
+
+### Backlog and 32 MiB storage-budget scenario
+
+`SubscriptionBacklogBenchmark.FourWriters_64Devices_6000Registrations_32MiBBudget`
+runs the mandated scenario on the default service configuration: two
+receivers subscribe on the empty database and confirm their (empty) copies;
+four writers then issue 6,000 synchronous registrations across 64 devices,
+each device repeatedly updating its own single event, with independent
+pseudorandom 12 KiB attribute and 4 KiB payload blobs. An online follower
+pages and acks every registration as it commits while an offline receiver
+acks nothing. After a flush and full compaction of both column families the
+offline receiver still drains all 6,000 registrations (verifying every blob
+and that applying the stream reproduces the live database). Once both
+receivers confirm the backlog, the test runs retention cleanup, flushes and
+full-compacts again, and asserts the summed logical size of every file the
+service keeps for the database -- data, WAL and subscription files -- is at
+most 32 MiB. After another service restart both receivers continue collecting
+new registrations from their persisted positions. In the reference
+environment the measured total is about 3.2 MiB.
 
 ## Design notes and scope
 

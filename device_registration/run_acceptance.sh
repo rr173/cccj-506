@@ -38,3 +38,15 @@ if [ -n "${GTEST_ARGS:-}" ]; then
 else
   ./build/device_history_test
 fi
+
+echo "Running named-subscription acceptance tests..."
+# Includes the mandated backlog scenario: four writers, 64 devices, 6,000
+# sync registrations, an online follower, an offline receiver that acks
+# nothing, drain after compaction, then cleanup with a 32 MiB logical-size
+# budget and continued delivery across a restart.
+if [ -n "${SUB_GTEST_ARGS:-}" ]; then
+  # shellcheck disable=SC2086
+  ./build/subscription_test $SUB_GTEST_ARGS
+else
+  ./build/subscription_test
+fi

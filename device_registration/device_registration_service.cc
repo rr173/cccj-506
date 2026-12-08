@@ -1348,6 +1348,25 @@ rocksdb::Status DeviceRegistrationService::Open(
     svc->history_ = std::move(history);
   }
 
+  // Open the durable named-subscription store. Like the history store it
+  // lives under the original database directory by default, so subscription
+  // files survive WAL disk migration/retirement and service restarts.
+  if (opts.enable_subscriptions) {
+    const std::string subscription_dir =
+        opts.subscription_dir.empty()
+            ? opts.db_path + "/subscriptions"
+            : opts.subscription_dir;
+    std::unique_ptr<SubscriptionStore> subscriptions;
+    s = SubscriptionStore::Open(subscription_dir, svc->db_.get(),
+                                svc->device_cf_, svc->events_cf_,
+                                &subscriptions);
+    if (!s.ok()) {
+      svc->Close();
+      return s;
+    }
+    svc->subscriptions_ = std::move(subscriptions);
+  }
+
   *service = std::move(svc);
   return rocksdb::Status::OK();
 }
@@ -1361,6 +1380,11 @@ void DeviceRegistrationService::Close() {
     return;
   }
   closed_ = true;
+  // Durably close the subscription journal before the DB and migration layer.
+  if (subscriptions_) {
+    subscriptions_->Close();
+    subscriptions_.reset();
+  }
   // Durably close the history journal before the DB and migration layer.
   if (history_) {
     history_->Close();
@@ -1470,6 +1494,20 @@ rocksdb::Status DeviceRegistrationService::RegisterDevice(
       }
     }
 
+    uint64_t subscription_seq = 0;
+    if (subscriptions_) {
+      // One gap-free journal frame per confirmed registration in the same
+      // total order as the database commit. The frame is appended under the
+      // commit-order lock immediately after the synced batch, so the
+      // subscription stream order equals the RocksDB commit order.
+      s = subscriptions_->AppendRegistration(
+          batch_id, batch_sequence, device_key, device_value, event_key,
+          event_value, &subscription_seq);
+      if (!s.ok()) {
+        return s;
+      }
+    }
+
     {
       std::lock_guard<std::mutex> lock(last_batch_mu_);
       if (batch_sequence >= last_confirmed_sequence_.load(
@@ -1484,6 +1522,7 @@ rocksdb::Status DeviceRegistrationService::RegisterDevice(
       result->batch_id = batch_id;
       result->sequence = batch_sequence;
       result->history_rank = history_rank;
+      result->subscription_seq = subscription_seq;
     }
   }
   return rocksdb::Status::OK();
@@ -1818,6 +1857,89 @@ rocksdb::Status DeviceRegistrationService::RetireWhenReady(
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
+}
+
+// ---------------------------------------------------------------------------
+// Named subscription pass-through API
+// ---------------------------------------------------------------------------
+
+rocksdb::Status DeviceRegistrationService::CreateSubscription(
+    const std::string& name, SubscriptionState* state_out) {
+  if (subscriptions_ == nullptr) {
+    return rocksdb::Status::NotSupported(
+        "named subscriptions are disabled (enable_subscriptions=false)");
+  }
+  return subscriptions_->CreateSubscription(name, state_out);
+}
+
+rocksdb::Status DeviceRegistrationService::ReadSubscriptionSnapshot(
+    const std::string& name,
+    std::unique_ptr<SubscriptionSnapshot>* snapshot_out) {
+  if (subscriptions_ == nullptr) {
+    return rocksdb::Status::NotSupported(
+        "named subscriptions are disabled (enable_subscriptions=false)");
+  }
+  return subscriptions_->ReadSnapshot(name, snapshot_out);
+}
+
+rocksdb::Status DeviceRegistrationService::ConfirmSubscriptionSnapshot(
+    const std::string& name) {
+  if (subscriptions_ == nullptr) {
+    return rocksdb::Status::NotSupported(
+        "named subscriptions are disabled (enable_subscriptions=false)");
+  }
+  return subscriptions_->ConfirmSnapshot(name);
+}
+
+rocksdb::Status DeviceRegistrationService::ReadSubscriptionPage(
+    const std::string& name, uint64_t from_seq, size_t max_entries,
+    SubscriptionPage* page_out) {
+  if (subscriptions_ == nullptr) {
+    return rocksdb::Status::NotSupported(
+        "named subscriptions are disabled (enable_subscriptions=false)");
+  }
+  return subscriptions_->ReadPage(name, from_seq, max_entries, page_out);
+}
+
+rocksdb::Status DeviceRegistrationService::AckSubscription(
+    const std::string& name, uint64_t seq) {
+  if (subscriptions_ == nullptr) {
+    return rocksdb::Status::NotSupported(
+        "named subscriptions are disabled (enable_subscriptions=false)");
+  }
+  return subscriptions_->Ack(name, seq);
+}
+
+rocksdb::Status DeviceRegistrationService::GetSubscriptionState(
+    const std::string& name, SubscriptionState* state_out) const {
+  if (subscriptions_ == nullptr) {
+    return rocksdb::Status::NotSupported(
+        "named subscriptions are disabled (enable_subscriptions=false)");
+  }
+  return subscriptions_->GetState(name, state_out);
+}
+
+std::vector<SubscriptionState>
+DeviceRegistrationService::ListSubscriptions() const {
+  if (subscriptions_ == nullptr) {
+    return {};
+  }
+  return subscriptions_->ListSubscriptions();
+}
+
+rocksdb::Status DeviceRegistrationService::CompactSubscriptionStore() {
+  if (subscriptions_ == nullptr) {
+    return rocksdb::Status::NotSupported(
+        "named subscriptions are disabled (enable_subscriptions=false)");
+  }
+  return subscriptions_->Compact();
+}
+
+uint64_t DeviceRegistrationService::SubscriptionLogicalBytes() const {
+  if (subscriptions_ == nullptr) {
+    return 0;
+  }
+  return subscriptions_->LogicalBytes();
 }
 
 }  // namespace device_registration

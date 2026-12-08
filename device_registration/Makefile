@@ -30,18 +30,20 @@ ROCKSDB_LIB := $(ROCKSDB_ROOT)/librocksdb.a
 # Libraries the RocksDB build was configured with (see make_config.mk).
 ROCKSDB_LDLIBS := -lpthread -lrt -ldl -lz -lbz2 -lzstd -lm
 
-MODULE_SRCS := wal_disk_router.cc wal_migration.cc device_registration_service.cc
+MODULE_SRCS := wal_disk_router.cc wal_migration.cc device_registration_service.cc subscription_store.cc
 MODULE_OBJS := $(patsubst %.cc,$(BUILD_DIR)/%.o,$(MODULE_SRCS))
 TEST_OBJ := $(BUILD_DIR)/device_registration_test.o
 HIST_TEST_OBJ := $(BUILD_DIR)/device_history_test.o
+SUB_TEST_OBJ := $(BUILD_DIR)/subscription_test.o
 GTEST_OBJ := $(BUILD_DIR)/gtest-all.o
 TEST_BIN := $(BUILD_DIR)/device_registration_test
 HIST_TEST_BIN := $(BUILD_DIR)/device_history_test
-DEP_FILES := $(MODULE_OBJS:.o=.d) $(TEST_OBJ:.o=.d) $(HIST_TEST_OBJ:.o=.d)
+SUB_TEST_BIN := $(BUILD_DIR)/subscription_test
+DEP_FILES := $(MODULE_OBJS:.o=.d) $(TEST_OBJ:.o=.d) $(HIST_TEST_OBJ:.o=.d) $(SUB_TEST_OBJ:.o=.d)
 
-.PHONY: all test clean gtest test-history history-bench
+.PHONY: all test clean gtest test-history history-bench test-subscription
 
-all: $(TEST_BIN) $(HIST_TEST_BIN)
+all: $(TEST_BIN) $(HIST_TEST_BIN) $(SUB_TEST_BIN)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -61,12 +63,19 @@ $(TEST_OBJ): device_registration_test.cc device_registration_service.h wal_disk_
 $(HIST_TEST_OBJ): device_history_test.cc device_registration_service.h wal_disk_router.h wal_migration.h | $(BUILD_DIR)
 	$(CXX) $(CXXSTD) $(RTTI_FLAG) -O1 -g $(WARN) -MMD -MP $(PLATFORM_DEFS) $(INCLUDES) -c $< -o $@
 
+$(SUB_TEST_OBJ): subscription_test.cc device_registration_service.h subscription_store.h wal_disk_router.h wal_migration.h | $(BUILD_DIR)
+	$(CXX) $(CXXSTD) $(RTTI_FLAG) -O1 -g $(WARN) -MMD -MP $(PLATFORM_DEFS) $(INCLUDES) -c $< -o $@
+
 $(TEST_BIN): $(MODULE_OBJS) $(TEST_OBJ) $(GTEST_OBJ) $(ROCKSDB_LIB)
 	$(CXX) $(CXXSTD) -O1 -g $(MODULE_OBJS) $(TEST_OBJ) $(GTEST_OBJ) \
 	  $(ROCKSDB_LIB) $(ROCKSDB_LDLIBS) -o $@
 
 $(HIST_TEST_BIN): $(MODULE_OBJS) $(HIST_TEST_OBJ) $(GTEST_OBJ) $(ROCKSDB_LIB)
 	$(CXX) $(CXXSTD) -O1 -g $(MODULE_OBJS) $(HIST_TEST_OBJ) $(GTEST_OBJ) \
+	  $(ROCKSDB_LIB) $(ROCKSDB_LDLIBS) -o $@
+
+$(SUB_TEST_BIN): $(MODULE_OBJS) $(SUB_TEST_OBJ) $(GTEST_OBJ) $(ROCKSDB_LIB)
+	$(CXX) $(CXXSTD) -O1 -g $(MODULE_OBJS) $(SUB_TEST_OBJ) $(GTEST_OBJ) \
 	  $(ROCKSDB_LIB) $(ROCKSDB_LDLIBS) -o $@
 
 # Build and run the full suite. Extra gtest args via GTEST_ARGS, e.g.
@@ -83,6 +92,11 @@ test-history: $(HIST_TEST_BIN)
 # Run only the fast correctness tests, excluding the long storage benchmark.
 test-history-fast: $(HIST_TEST_BIN)
 	$(HIST_TEST_BIN) --gtest_filter='-*SixtyFourMiBBudget*' $(GTEST_ARGS)
+
+# Build and run the named-subscription suite (includes the 32 MiB backlog
+# acceptance scenario; filter with GTEST_ARGS).
+test-subscription: $(SUB_TEST_BIN)
+	$(SUB_TEST_BIN) $(GTEST_ARGS)
 
 clean:
 	rm -rf $(BUILD_DIR)

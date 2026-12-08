@@ -27,6 +27,7 @@
 #include "rocksdb/db.h"
 #include "rocksdb/listener.h"
 #include "rocksdb/status.h"
+#include "subscription_store.h"
 #include "wal_migration.h"
 
 namespace device_registration {
@@ -71,6 +72,10 @@ struct RegistrationResult {
   // Position of this registration in the post-go-live database commit order
   // used by the batch-id history window (1-based; 0 when history is disabled).
   uint64_t history_rank = 0;
+  // Gap-free position of this registration in the named-subscription delivery
+  // stream (1-based across every confirmed registration since the store was
+  // created; 0 when subscriptions are disabled).
+  uint64_t subscription_seq = 0;
 };
 
 // Number of complete post-go-live registrations retained in the batch-id
@@ -191,6 +196,23 @@ struct DeviceRegistrationServiceOptions {
   // Alternative spelling of history_window_batches; when non-zero it takes
   // precedence over history_window_batches.
   size_t history_window_size = 0;
+
+  // Enable the durable named-subscription store. When enabled (the default),
+  // every confirmed registration is also appended to the subscription
+  // journal in commit order and receivers can create named subscriptions,
+  // confirm an initial full-database copy, and page through registrations
+  // from that commit point with independent durable acknowledgment positions.
+  // When false, no subscription files are written and the subscription API
+  // returns Status::NotSupported; ordinary registration, history and WAL
+  // migration behavior is unchanged.
+  bool enable_subscriptions = true;
+
+  // Directory holding the subscription journal, per-subscription state and
+  // materialized initial copies. Defaults to
+  // "<db_path>/subscriptions", i.e. a subdirectory of the original RocksDB
+  // database directory (the LSM/control disk that stays mounted across a WAL
+  // migration), so subscription files survive WAL retirement and restarts.
+  std::string subscription_dir;
 };
 
 // Tracks the largest sequence number observed in completed flushes per CF.
@@ -214,7 +236,6 @@ class FlushProgressListener : public rocksdb::EventListener {
 // Durable, bounded batch-id history store. Defined in
 // device_registration_service.cc; the service owns one instance.
 class BatchHistoryStore;
-
 class DeviceRegistrationService {
  public:
   // Product-defined history window size in complete post-go-live
@@ -315,6 +336,54 @@ class DeviceRegistrationService {
   // The underlying history store (may be nullptr when history is disabled).
   BatchHistoryStore* batch_history() const { return history_.get(); }
 
+  // ---- Named subscriptions ----
+  //
+  // Creates a subscription under `name` and materializes its initial full
+  // database copy (every device_state and state_events record at one commit
+  // point). Registrations can continue while the copy is being generated or
+  // read. Creating the same name again resumes the original subscription with
+  // its original progress; a different name starts independently at the
+  // current commit point. The subscription survives service restarts.
+  rocksdb::Status CreateSubscription(const std::string& name,
+                                     SubscriptionState* state_out);
+
+  // Re-reads the initial copy of an existing subscription by name, before or
+  // after confirmation. The returned snapshot is immutable and keeps its
+  // original bytes even while registration continues.
+  rocksdb::Status ReadSubscriptionSnapshot(
+      const std::string& name,
+      std::unique_ptr<SubscriptionSnapshot>* snapshot_out);
+
+  // Explicitly confirms receipt of the initial copy. Pages can only be
+  // collected after this. Idempotent.
+  rocksdb::Status ConfirmSubscriptionSnapshot(const std::string& name);
+
+  // Reads one page of registrations starting from subscription sequence
+  // `from_seq` (1-based after the copy's commit point), ordered by commit.
+  // Every entry carries the registration id, the current device state and
+  // its paired event; both parts always share one entry/page. Unacknowledged
+  // pages can be re-read. `max_entries` of 0 uses the store default.
+  rocksdb::Status ReadSubscriptionPage(const std::string& name,
+                                       uint64_t from_seq, size_t max_entries,
+                                       SubscriptionPage* page_out);
+
+  // Durably acknowledges that `seq` and every earlier sequence have been
+  // received by this subscription. Re-acknowledging the same sequence
+  // succeeds; another subscription's position is never affected.
+  rocksdb::Status AckSubscription(const std::string& name, uint64_t seq);
+
+  // Durable state and logical on-disk size of the subscription store.
+  rocksdb::Status GetSubscriptionState(
+      const std::string& name, SubscriptionState* state_out) const;
+  std::vector<SubscriptionState> ListSubscriptions() const;
+  rocksdb::Status CompactSubscriptionStore();
+  uint64_t SubscriptionLogicalBytes() const;
+
+  // The underlying subscription store (may be nullptr when disabled).
+  SubscriptionStore* subscription_store() const {
+    return subscriptions_.get();
+  }
+
   rocksdb::DB* db() const { return db_.get(); }
   rocksdb::ColumnFamilyHandle* device_cf() const { return device_cf_; }
   rocksdb::ColumnFamilyHandle* events_cf() const { return events_cf_; }
@@ -377,6 +446,8 @@ class DeviceRegistrationService {
 
   // Durable batch-id history store (nullptr when disabled).
   std::unique_ptr<BatchHistoryStore> history_;
+  // Durable named-subscription store (nullptr when disabled).
+  std::unique_ptr<SubscriptionStore> subscriptions_;
   // Serializes the database commit together with the history record append so
   // that history commit ranks are exactly the database commit order even
   // when registration calls arrive from multiple writer threads. RocksDB
