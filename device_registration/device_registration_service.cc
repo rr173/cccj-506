@@ -22,6 +22,7 @@
 #endif
 
 #include "db/write_batch_internal.h"
+#include "device_search_store.h"
 #include "rocksdb/write_batch.h"
 
 namespace device_registration {
@@ -1367,6 +1368,44 @@ rocksdb::Status DeviceRegistrationService::Open(
     svc->subscriptions_ = std::move(subscriptions);
   }
 
+  // Recover the online troubleshooting search index whenever its durable
+  // marker exists, even if enable_device_search is false: a registry whose
+  // search was enabled before the restart must keep serving searches without
+  // the user re-issuing enablement. With no marker the store stays null
+  // (feature-off cost zero) until EnableDeviceSearch() is called at runtime.
+  const std::string search_dir =
+      opts.search_dir.empty() ? opts.db_path + "/device_search"
+                              : opts.search_dir;
+  svc->search_dir_path_ = search_dir;
+  svc->search_default_page_size_ =
+      opts.search_default_page_size == 0 ? 16 : opts.search_default_page_size;
+  svc->search_build_delay_us_ = opts.search_build_delay_us;
+  {
+    std::unique_ptr<DeviceSearchStore> search;
+    s = DeviceSearchStore::Open(search_dir, svc->db_.get(), svc->device_cf_,
+                                svc->events_cf_, /*create_if_missing=*/false,
+                                opts.search_build_delay_us, &search);
+    if (!s.ok()) {
+      svc->Close();
+      return s;
+    }
+    if (search) {
+      DeviceSearchStatusInfo search_status = search->GetStatus();
+      svc->search_ = std::move(search);
+      if (search_status.state == DeviceSearchState::kBuilding) {
+        // A crash interrupted a previous enablement: resume the backfill.
+        svc->search_->StartBuild();
+      }
+    }
+  }
+  if (opts.enable_device_search && svc->search_ == nullptr) {
+    s = svc->StartDeviceSearchIndex();
+    if (!s.ok()) {
+      svc->Close();
+      return s;
+    }
+  }
+
   *service = std::move(svc);
   return rocksdb::Status::OK();
 }
@@ -1384,6 +1423,12 @@ void DeviceRegistrationService::Close() {
   if (subscriptions_) {
     subscriptions_->Close();
     subscriptions_.reset();
+  }
+  // Stop/join the search backfill thread and close its journal before the DB
+  // handles are destroyed (the builder scans through the DB pointers).
+  if (search_) {
+    search_->Close();
+    search_.reset();
   }
   // Durably close the history journal before the DB and migration layer.
   if (history_) {
@@ -1505,6 +1550,28 @@ rocksdb::Status DeviceRegistrationService::RegisterDevice(
           event_value, &subscription_seq);
       if (!s.ok()) {
         return s;
+      }
+    }
+
+    if (search_) {
+      // Keep the troubleshooting secondary index current in commit order. The
+      // delta carries the new (model, status) membership and the paired event
+      // id of this registration; the store removes the device from its previous
+      // bucket itself. This runs even while the initial backfill is building,
+      // so eligibility-changing registrations are never lost.
+      DeviceSearchStore* search_store = nullptr;
+      {
+        std::lock_guard<std::mutex> lifecycle_lock(search_lifecycle_mu_);
+        search_store = search_.get();
+      }
+      if (search_store != nullptr) {
+        s = search_store->ApplyRegistration(
+            batch_sequence, batch_id, device.device_id,
+            device_to_store.model, device_to_store.status,
+            event_to_store.event_id);
+        if (!s.ok()) {
+          return s;
+        }
       }
     }
 

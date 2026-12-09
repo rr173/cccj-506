@@ -30,20 +30,22 @@ ROCKSDB_LIB := $(ROCKSDB_ROOT)/librocksdb.a
 # Libraries the RocksDB build was configured with (see make_config.mk).
 ROCKSDB_LDLIBS := -lpthread -lrt -ldl -lz -lbz2 -lzstd -lm
 
-MODULE_SRCS := wal_disk_router.cc wal_migration.cc device_registration_service.cc subscription_store.cc
+MODULE_SRCS := wal_disk_router.cc wal_migration.cc device_registration_service.cc subscription_store.cc device_search_store.cc
 MODULE_OBJS := $(patsubst %.cc,$(BUILD_DIR)/%.o,$(MODULE_SRCS))
 TEST_OBJ := $(BUILD_DIR)/device_registration_test.o
 HIST_TEST_OBJ := $(BUILD_DIR)/device_history_test.o
 SUB_TEST_OBJ := $(BUILD_DIR)/subscription_test.o
+SEARCH_TEST_OBJ := $(BUILD_DIR)/device_search_test.o
 GTEST_OBJ := $(BUILD_DIR)/gtest-all.o
 TEST_BIN := $(BUILD_DIR)/device_registration_test
 HIST_TEST_BIN := $(BUILD_DIR)/device_history_test
 SUB_TEST_BIN := $(BUILD_DIR)/subscription_test
-DEP_FILES := $(MODULE_OBJS:.o=.d) $(TEST_OBJ:.o=.d) $(HIST_TEST_OBJ:.o=.d) $(SUB_TEST_OBJ:.o=.d)
+SEARCH_TEST_BIN := $(BUILD_DIR)/device_search_test
+DEP_FILES := $(MODULE_OBJS:.o=.d) $(TEST_OBJ:.o=.d) $(HIST_TEST_OBJ:.o=.d) $(SUB_TEST_OBJ:.o=.d) $(SEARCH_TEST_OBJ:.o=.d)
 
-.PHONY: all test clean gtest test-history history-bench test-subscription
+.PHONY: all test clean gtest test-history history-bench test-subscription test-search search-bench
 
-all: $(TEST_BIN) $(HIST_TEST_BIN) $(SUB_TEST_BIN)
+all: $(TEST_BIN) $(HIST_TEST_BIN) $(SUB_TEST_BIN) $(SEARCH_TEST_BIN)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -66,6 +68,9 @@ $(HIST_TEST_OBJ): device_history_test.cc device_registration_service.h wal_disk_
 $(SUB_TEST_OBJ): subscription_test.cc device_registration_service.h subscription_store.h wal_disk_router.h wal_migration.h | $(BUILD_DIR)
 	$(CXX) $(CXXSTD) $(RTTI_FLAG) -O1 -g $(WARN) -MMD -MP $(PLATFORM_DEFS) $(INCLUDES) -c $< -o $@
 
+$(SEARCH_TEST_OBJ): device_search_test.cc device_registration_service.h device_search_store.h wal_disk_router.h wal_migration.h | $(BUILD_DIR)
+	$(CXX) $(CXXSTD) $(RTTI_FLAG) -O1 -g $(WARN) -MMD -MP $(PLATFORM_DEFS) $(INCLUDES) -c $< -o $@
+
 $(TEST_BIN): $(MODULE_OBJS) $(TEST_OBJ) $(GTEST_OBJ) $(ROCKSDB_LIB)
 	$(CXX) $(CXXSTD) -O1 -g $(MODULE_OBJS) $(TEST_OBJ) $(GTEST_OBJ) \
 	  $(ROCKSDB_LIB) $(ROCKSDB_LDLIBS) -o $@
@@ -76,6 +81,10 @@ $(HIST_TEST_BIN): $(MODULE_OBJS) $(HIST_TEST_OBJ) $(GTEST_OBJ) $(ROCKSDB_LIB)
 
 $(SUB_TEST_BIN): $(MODULE_OBJS) $(SUB_TEST_OBJ) $(GTEST_OBJ) $(ROCKSDB_LIB)
 	$(CXX) $(CXXSTD) -O1 -g $(MODULE_OBJS) $(SUB_TEST_OBJ) $(GTEST_OBJ) \
+	  $(ROCKSDB_LIB) $(ROCKSDB_LDLIBS) -o $@
+
+$(SEARCH_TEST_BIN): $(MODULE_OBJS) $(SEARCH_TEST_OBJ) $(GTEST_OBJ) $(ROCKSDB_LIB)
+	$(CXX) $(CXXSTD) -O1 -g $(MODULE_OBJS) $(SEARCH_TEST_OBJ) $(GTEST_OBJ) \
 	  $(ROCKSDB_LIB) $(ROCKSDB_LDLIBS) -o $@
 
 # Build and run the full suite. Extra gtest args via GTEST_ARGS, e.g.
@@ -97,6 +106,21 @@ test-history-fast: $(HIST_TEST_BIN)
 # acceptance scenario; filter with GTEST_ARGS).
 test-subscription: $(SUB_TEST_BIN)
 	$(SUB_TEST_BIN) $(GTEST_ARGS)
+
+# Build and run the online troubleshooting search suite (includes the
+# 32,768-device P95 benchmark; filter with GTEST_ARGS, e.g.
+#   make test-search GTEST_ARGS='--gtest_filter=SearchCorrectnessTest.*').
+test-search: $(SEARCH_TEST_BIN)
+	$(SEARCH_TEST_BIN) $(GTEST_ARGS)
+
+# Run only the fast search correctness/concurrency/crash tests, excluding the
+# representative 32,768-device latency benchmark.
+test-search-fast: $(SEARCH_TEST_BIN)
+	$(SEARCH_TEST_BIN) --gtest_filter='-SearchPerformanceBenchmark.*' $(GTEST_ARGS)
+
+# Run the representative P95 benchmark only.
+search-bench: $(SEARCH_TEST_BIN)
+	$(SEARCH_TEST_BIN) --gtest_filter='SearchPerformanceBenchmark.*' $(GTEST_ARGS)
 
 clean:
 	rm -rf $(BUILD_DIR)

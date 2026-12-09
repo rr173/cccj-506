@@ -352,6 +352,109 @@ most 32 MiB. After another service restart both receivers continue collecting
 new registrations from their persisted positions. In the reference
 environment the measured total is about 3.2 MiB.
 
+## Online troubleshooting search (model + status index)
+
+The duty workflow needs "every device of a given model currently in a given
+status, with the event paired with each device's latest registration", paged
+by device id. Before this feature the only path was `ListDevices()` (a full
+scan and decode of every device record, including the ~2 KiB status
+attributes) followed by caller-side exact filtering and per-device event
+lookup; ordinary event reads additionally require a known event id.
+
+The module adds an **online-enableable, durable secondary index** over
+`device_state`: exact `(model, status)` buckets containing device ids in
+raw byte order, each entry carrying the paired event id of the device's
+latest registration batch. It is implemented in
+`device_search_store.h/.cc` (`DeviceSearchStore`) and exposed on
+`DeviceRegistrationService`; no core RocksDB source was modified.
+
+### Protocol and semantics
+
+- **Enable online, no write pause.** `EnableDeviceSearch()` starts a
+  background backfill and waits for completion (bounded by a timeout; the
+  default is 10 minutes). `StartDeviceSearchIndex()` is the non-blocking
+  form; `GetDeviceSearchStatus()` / `WaitForDeviceSearchReady()` report
+  `kDisabled / kBuilding / kReady / kFailed` with progress. While the index
+  is building, queries return `Status::Incomplete` with an explicit message;
+  normal reads and every `RegisterDevice` keep succeeding, including
+  registrations that change model/status eligibility.
+- **Backfill at one commit point.** The builder takes a RocksDB snapshot,
+  scans `state_events` once to map each `batch_id` to its paired event, then
+  scans `device_state` and correlates each device's current `batch_id` with
+  that event. The resulting image is published under the store mutex; live
+  registration deltas applied during the build carry real batch sequences
+  and any post-snapshot delta wins the merge, so no scanned value can
+  overwrite a newer index entry.
+- **Commit-path maintenance.** Every confirmed registration applies one
+  index delta (remove the device from its old `(model,status)` bucket,
+  insert into the new one with the new paired event) on the service commit
+  lock, and appends a CRC-framed record to `device_search/journal.log`
+  before the batch id is returned.
+- **Stable paged queries.** `OpenDeviceSearchQuery(model, status, &cursor)`
+  (aliases `OpenDeviceSearch` / `OpenTroubleshootQuery` /
+  `OpenDeviceSearchCursor` / `OpenSearchQuery`) coordinates with the commit
+  lock, takes a snapshot and materializes the byte-ordered `DeviceSearchRef`
+  list once. `DeviceSearchQuery::NextPage(max_entries, &page)` returns
+  `DeviceSearchHit{DeviceRecord device; StateEventRecord event; ...}` read
+  through the pinned snapshot, so continued paging in the same process
+  keeps the original result set and original event bytes even when a device
+  changes status, the event id is overwritten by a later registration, or
+  compaction runs. Each device appears exactly once. A new query takes a new
+  commit point and sees every registration confirmed before it started.
+  One-shot helpers `SearchDevices` / `SearchDevicePage` /
+  `SearchDevicesPage(offset, limit)` and aliases `TroubleshootSearch`,
+  `QueryDevicesByModelStatus`, `SearchDeviceRegistry`, `Search`,
+  `QueryDevices` cover the same path. Model and status are exact, non-empty
+  matches; device ids use the covered `[A-Za-z0-9-]` alphabet and ordering
+  is raw byte order (`std::map<std::string>` / `memcmp` semantics).
+- **Durability and restart.** Files live in `<db_path>/device_search/`
+  (override with `search_dir`, i.e. on the original LSM/control disk):
+  `state.dat` (checksummed phase marker, atomically replaced),
+  `snapshot.dat` (checksummed full ordered index image), `journal.log`
+  (CRC-framed deltas; torn/CRC-bad tails are truncated at recovery).
+  Publish writes snapshot → resets journal → flips the marker to `ready`.
+  A `ready` registry is recovered from snapshot plus journal replay on
+  `DeviceRegistrationService::Open` **automatically**, so search keeps
+  working after restart without re-enabling. A `building` marker left by a
+  crash resumes a full rebuild; a half-written search frame never enters
+  the index.
+- **Torn WAL tail / process crash.** The search index is derived from the
+  two authoritative CFs. A partial trailing RocksDB WAL batch is dropped by
+  RocksDB recovery (point-in-time recovery) and is therefore absent from
+  any rebuilt index; the acceptance suite also SIGKILLs a helper process
+  mid-build, appends a torn WAL record, reopens and completes enablement,
+  and verifies every confirmed match plus the absence of the ghost record.
+- **Feature-off cost.** With no `device_search/state.dat` and
+  `enable_device_search=false`, no store is created and registration/read
+  paths take one null pointer check. `enable_device_search=true` starts a
+  build at Open; `search_default_page_size` and `search_build_delay_us`
+  (test/operator throttle) are also available.
+
+### Performance verification
+
+`SearchPerformanceBenchmark.Representative32768Devices_16Matches_P95UnderEighth`
+builds 32,768 devices with ~2 KiB attributes each and 16 exact matches
+whose zero-padded ids lie in the latter half of byte order, warms both
+paths, and compares 200 independent queries of the first 8 devices plus
+paired events against the pre-change procedure (`ListDevices` full decode +
+filter + byte sort + paired-event lookup). In the reference environment the
+baseline P95 is about 443 ms while the indexed query P95 is about
+0.13 ms (roughly 3,400x; the acceptance assertion requires only
+`search_p95 * 8 < baseline_p95`).
+
+Run only the search suite:
+
+```bash
+make -C /workspace/device_registration test-search
+# fast correctness/crash/concurrency subset (skips the P95 benchmark):
+make -C /workspace/device_registration test-search-fast
+# benchmark only:
+make -C /workspace/device_registration search-bench
+```
+
+The search suite is also the fourth section of `run_acceptance.sh`
+(`SEARCH_FAST=1` skips the benchmark; `SEARCH_GTEST_ARGS` forwards a filter).
+
 ## Design notes and scope
 
 - The feature is implemented as a service/policy layer over the public

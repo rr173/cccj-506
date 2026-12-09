@@ -50,3 +50,19 @@ if [ -n "${SUB_GTEST_ARGS:-}" ]; then
 else
   ./build/subscription_test
 fi
+
+echo "Running online troubleshooting search acceptance tests..."
+# Covers exact model+status matching, device-id byte order, stable pinned
+# cursors under mutation/compaction, online enablement with parallel writers,
+# explicit not-ready state, restart persistence, torn-WAL/SIGKILL crash
+# recovery and the 32,768-device P95 < 1/8 benchmark. Set
+# SEARCH_GTEST_ARGS='--gtest_filter=...' to select a subset; set
+# SEARCH_FAST=1 to skip the long P95 benchmark.
+if [ -n "${SEARCH_GTEST_ARGS:-}" ]; then
+  # shellcheck disable=SC2086
+  ./build/device_search_test $SEARCH_GTEST_ARGS
+elif [ "${SEARCH_FAST:-0}" = "1" ]; then
+  ./build/device_search_test --gtest_filter='-SearchPerformanceBenchmark.*'
+else
+  ./build/device_search_test
+fi
